@@ -177,7 +177,7 @@ The split between protocol and work is an estimate based on character counts, so
 
 On two architecture reviews with Amazon Nova Pro, run three times each, an Adhocracy used 15 to 25 times more tokens than a fan-out Graph or agents as tools, took 3 to 4 times longer, and scored lower on a fixed rubric (4.0 to 4.3 out of 5, against 4.7 to 5.0). The protocol took more than half of member input tokens.
 
-Those reviews split into independent roles in advance, which is the case a Graph handles best. A third task gave each role private facts that had to be combined across roles. There too, an Adhocracy scored no better (1.7 out of 5) than a Graph (2.7) or agents as tools (2.0), at 12 to 20 times the cost. Members read each other's results but did not combine facts across roles. If you can name the steps or roles up front, use a Graph. Method and raw data are in `strands-py/tests_integ/adhocracy/RESULTS.md`.
+Those reviews split into independent roles in advance, which is the case a Graph handles best. A third task gave each role private facts that had to be combined across roles. There too, an Adhocracy scored no better (1.7 out of 5) than a Graph (2.7) or agents as tools (2.0), at 16 to 31 times the tokens. Members read each other's results but did not combine facts across roles. If you can name the steps or roles up front, use a Graph. Method and raw data are in `strands-py/tests_integ/adhocracy/RESULTS.md`.
 
 Ways to reduce cost: use fewer members, set `max_writes_per_cycle=1`, lower `context_entries`, and set a `token_budget`.
 

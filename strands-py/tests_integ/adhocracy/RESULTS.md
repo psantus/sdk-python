@@ -150,7 +150,7 @@ Total spend for this scenario: about USD 1.03. Raw data: `results/comparison-cou
 
 ## Conclusion
 
-Across 27 measured runs on three scenarios, Adhocracy cost 12 to 30 times more than a fan-out Graph and never scored
+Across 27 measured runs on three scenarios, Adhocracy used 16 to 31 times more tokens than a Graph or agents-as-tools and never scored
 higher. The evidence does not support using it over a Graph or agents-as-tools with Nova Pro, including on the
 coupled task built to favor it. A stronger model, a prompt that asks members to check results against their own
 private facts, or a different task could change this, but none of those has been measured.
