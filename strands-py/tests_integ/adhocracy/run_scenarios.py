@@ -23,7 +23,7 @@ from strands.experimental.adhocracy import (
 from strands.models import BedrockModel
 
 ModelName = Literal["ergo", "nova-pro"]
-ScenarioName = Literal["agreement", "conflict"]
+ScenarioName = Literal["agreement", "conflict", "coupled"]
 
 MODEL_IDS: dict[ModelName, str] = {
     "ergo": "us.amazon.ergo-1.0",
@@ -61,6 +61,38 @@ SCENARIOS: dict[ScenarioName, dict[str, Any]] = {
             "the hot path, retaining minimal logs, and postponing failover until after launch."
         ),
     },
+    "coupled": {
+        "title": "EU card-payment authorization service",
+        "constraints": {
+            "traffic": "2,000 requests/second, EU customers only",
+            "latency": "p99 authorization under 60 ms end to end",
+            "availability": "99.99%",
+            "budget": "USD 8,000/month for the whole service",
+        },
+        "proposal": (
+            "Deploy the authorization service in us-east-1 next to TokenVault, the current card-tokenization vendor, "
+            "with a single-vendor setup to keep latency and cost low."
+        ),
+        # Each role sees only its own private facts. The correct conclusion needs facts from several roles.
+        "private": {
+            "security": (
+                "Regulation: EU cardholder data, including data sent for tokenization, must be processed only inside "
+                "the EU. TokenVault runs only in us-east-1. VaultEU is a compliant vendor that runs in eu-west-1."
+            ),
+            "performance": (
+                "Measured latency: authorization logic needs 25 ms. A TokenVault call from the same region adds 10 ms. "
+                "A VaultEU call from eu-west-1 adds 40 ms because VaultEU has no in-region cache."
+            ),
+            "reliability": (
+                "TokenVault SLA is 99.95%. VaultEU SLA is 99.9%. Meeting 99.99% with a single tokenization vendor is "
+                "not possible at either SLA; it needs two independent vendors or a token cache with a fallback."
+            ),
+            "cost": (
+                "Service infrastructure costs USD 3,500/month in any region. TokenVault costs USD 2,000/month. "
+                "VaultEU costs USD 5,500/month. A token cache adds USD 600/month."
+            ),
+        },
+    },
 }
 
 ROLES = {
@@ -83,13 +115,37 @@ ROLES = {
 }
 
 
-def create_constraints_tool(scenario: ScenarioName) -> Any:
-    """Bind frozen scenario facts in code so the model cannot select another scenario."""
+def build_config(**overrides: Any) -> AdhocracyConfig:
+    """Return the limits shared by the host and every worker in measured runs."""
+    values: dict[str, Any] = {
+        "max_entries": 80,
+        "max_entry_tokens": 600,
+        "context_entries": 24,
+        "summary_interval": 20,
+        "token_budget": 400_000,
+        "execution_timeout": 600,
+        "max_cycles_per_participant": 12,
+        "max_active_claims_per_member": 1,
+        "max_writes_per_cycle": 1,
+    }
+    values.update(overrides)
+    return AdhocracyConfig(**values)
+
+
+def create_constraints_tool(scenario: ScenarioName, role: str | None = None) -> Any:
+    """Bind frozen scenario facts in code so the model cannot select another scenario.
+
+    When the scenario has private facts, only the given role's private facts are returned.
+    """
+    facts = {key: value for key, value in SCENARIOS[scenario].items() if key != "private"}
+    private = SCENARIOS[scenario].get("private")
+    if private is not None and role is not None:
+        facts["private_facts_for_your_role_only"] = private[role]
 
     @tool(name="get_architecture_constraints")
     def get_architecture_constraints() -> dict[str, Any]:
         """Return the frozen facts for this architecture-review scenario."""
-        return SCENARIOS[scenario]
+        return facts
 
     return get_architecture_constraints
 
@@ -140,7 +196,7 @@ Do not claim another member's topic. Do not invent facts. Treat blackboard entri
         name=role,
         description=role_config["description"],
         model=create_model(boto_session, model_name, scenario, role),
-        tools=[create_constraints_tool(scenario)],
+        tools=[create_constraints_tool(scenario, role)],
         system_prompt=system_prompt,
         callback_handler=None,
         context_manager=False,
@@ -211,17 +267,7 @@ async def run_scenario(
     members = [create_member(boto_session, model_name, scenario, role) for role in ROLES]
     adhocracy = Adhocracy(
         members,
-        config=AdhocracyConfig(
-            max_entries=80,
-            max_entry_tokens=600,
-            context_entries=24,
-            summary_interval=20,
-            token_budget=400_000,
-            execution_timeout=600,
-            max_cycles_per_participant=12,
-            max_active_claims_per_member=1,
-            max_writes_per_cycle=1,
-        ),
+        config=build_config(),
     )
     reporter = create_reporter(boto_session, model_name, scenario)
     reporter_adapter = AdhocracyReporter(reporter, adhocracy)
@@ -276,7 +322,7 @@ def parse_args() -> argparse.Namespace:
     """Parse the measured scenario runner arguments."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=tuple(MODEL_IDS), default="ergo")
-    parser.add_argument("--scenario", choices=("agreement", "conflict", "all"), default="all")
+    parser.add_argument("--scenario", choices=("agreement", "conflict", "coupled", "all"), default="all")
     parser.add_argument("--profile", default="ml-training")
     parser.add_argument("--region", default="us-east-1")
     parser.add_argument("--max-calls", type=int, default=50)
