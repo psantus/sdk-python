@@ -21,10 +21,10 @@ mechanism.
 
 The local framework is implemented and has been run against Amazon Nova Pro on two architecture-review scenarios (see
 `strands-py/tests_integ/adhocracy/RESULTS.md`). Those runs show the protocol converges, but coordination used 54% to 61%
-of member input tokens, and there is no comparison with Graph or agents-as-tools yet. A DynamoDB store exists and passes the
-backend conformance tests against moto, and the same suite passes against a real DynamoDB table in us-east-1 (6 tests, 20 concurrent appends and claims). The A2A transport is not
-implemented. The feature stays experimental until that comparison and distributed
-validation satisfy the repository's graduation criteria.
+of member input tokens, and there is no comparison with Graph or agents-as-tools yet. A DynamoDB store and a host-driven A2A transport exist. The store passes the backend conformance tests against moto and
+against a real DynamoDB table in us-east-1 (6 tests, including 20 concurrent appends and claims). The A2A transport has
+run only over in-process ASGI and localhost sockets, not on AgentCore. The feature stays experimental until the
+comparison with other patterns and real distributed validation satisfy the repository's graduation criteria.
 
 ## Problem
 
