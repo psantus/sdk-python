@@ -64,6 +64,25 @@ Raw observed outputs:
 A preliminary conflict run is excluded from the table because the first harness let the model choose an enum-valued
 scenario argument and it selected `agreement`. The final harness binds scenario facts to a no-argument tool in code.
 
+## Members on AgentCore Runtime
+
+`agentcore/run_agentcore.py` ran the conflict scenario with each of the four members on its own AgentCore Runtime
+(direct code deployment, Python 3.13, arm64), deployed by `terraform/`. The host ran on a laptop and called each member
+over A2A with SigV4. The runtime session id was the Adhocracy session id. All runtimes shared the DynamoDB board.
+
+| Run | Status | Stop | Cycles | Model calls | Input tokens | Output tokens | Duration |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | failed | error | 16 | 28 | 116,304 | 3,368 | 249 s |
+| 2 | completed | quiescence | 26 | 50 | 272,906 | 5,980 | 123 s |
+
+Run 1 failed because Bedrock throttled the security member (`ThrottlingException` after 2 retries) while the
+comparison harness was using the same model. The framework recorded the failure as an error entry and stopped. Run 2
+ran alone and completed with 4 claim-backed results and 2 comments. Its input tokens are about twice the in-process
+conflict run. Run 2's data is in `results/agentcore-conflict.json`.
+
+What this validates: the host-driven A2A transport, SigV4 signing, runtime session routing, the `/ping` contract, and
+the DynamoDB store across separate runtimes. It does not validate a push notifier or throughput under load.
+
 ## Comparison with Graph and agents-as-tools
 
 `compare_patterns.py` runs the same two scenarios with three patterns, three times each, on Nova Pro:
@@ -101,6 +120,40 @@ less consistently than both alternatives.
 
 The comparison does not cover tasks whose decomposition is unknown in advance or whose subtasks depend on each other.
 Those are the tasks the pattern targets, and they remain untested.
+
+## Coupled scenario with role-private facts
+
+The `coupled` scenario tests the case the pattern targets: each role's facts tool returns facts only that role can see,
+and the correct conclusion needs facts from several roles. The EU-only rule (security) rules out TokenVault. VaultEU's
+extra 40 ms (performance) breaks the 60 ms target. VaultEU's price (cost) breaks the budget. No single vendor reaches
+99.99% (reliability). So the constraints cannot all be met together. The rubric checks each of these five deductions.
+The judge is Ergo, a different model from the Nova Pro writers, and sees every role's private facts.
+
+| Pattern | Mean tokens | Mean cost | Mean time | Scores (3 runs) | Mean score |
+|---|---:|---:|---:|---|---:|
+| Adhocracy, deterministic report | 232,986 | $0.2001 | 84 s | 2, 1, 2 | 1.7 |
+| Adhocracy, board through the shared synthesizer | 138,151 | $0.1239 | 70 s | 1, 2, 2 | 1.7 |
+| Graph | 7,462 | $0.0100 | 19 s | 2, 3, 3 | 2.7 |
+| Agents-as-tools | 8,671 | $0.0110 | 21 s | 1, 2, 3 | 2.0 |
+
+The deterministic Adhocracy report truncates each position, which could have hidden the deductions. The second
+Adhocracy row removes that difference by sending the full board through the same synthesizer the Graph uses, with its
+tokens counted. The score did not change.
+
+No pattern made the cross-role arithmetic (25 + 40 = 65 ms, 3,500 + 5,500 = 9,000 USD) or concluded that the
+constraints are jointly infeasible. Adhocracy members could read each other's results and comment, but they did not
+combine facts across roles. With Nova Pro, the shared board did not produce the cross-role reasoning it is meant to
+enable.
+
+Total spend for this scenario: about USD 1.03. Raw data: `results/comparison-coupled.json` and
+`results/comparison-coupled-adhocracy-synthesized.json`.
+
+## Conclusion
+
+Across 27 measured runs on three scenarios, Adhocracy cost 12 to 30 times more than a fan-out Graph and never scored
+higher. The evidence does not support using it over a Graph or agents-as-tools with Nova Pro, including on the
+coupled task built to favor it. A stronger model, a prompt that asks members to check results against their own
+private facts, or a different task could change this, but none of those has been measured.
 
 ## Ergo observations
 

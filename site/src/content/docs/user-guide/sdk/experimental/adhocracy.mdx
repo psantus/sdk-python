@@ -27,7 +27,7 @@ Prefer another pattern when:
 
 - The steps are known in advance. Use a [Graph](../multi-agent/graph.md) or a workflow.
 - One agent can finish the task with tools. Use [agents as tools](../multi-agent/agents-as-tools.md).
-- Cost matters more than perspective diversity. Members spend a large share of their input tokens on the protocol (see [Cost](#cost)).
+- The roles or steps are known in advance. A fan-out Graph was cheaper and scored better in measured runs (see [Cost](#cost)).
 
 ## Quick start
 
@@ -175,9 +175,9 @@ The split between protocol and work is an estimate based on character counts, so
 
 ## Cost
 
-In two measured architecture reviews on Amazon Nova Pro, the protocol took 54% and 61% of member input tokens. The runs used 31 and 36 model calls, 113,000 and 147,000 tokens, and cost about USD 0.10 and 0.13. Both ended by quiescence, and the conflicting scenario kept its divergent positions in the report.
+On two architecture reviews with Amazon Nova Pro, run three times each, an Adhocracy used 15 to 25 times more tokens than a fan-out Graph or agents as tools, took 3 to 4 times longer, and scored lower on a fixed rubric (4.0 to 4.3 out of 5, against 4.7 to 5.0). The protocol took more than half of member input tokens.
 
-These are two scenarios on one model, run once each. They show the pattern works. They do not show it is cheaper or better than a Graph or agents as tools, because that comparison has not been run yet. The raw results and method are in `strands-py/tests_integ/adhocracy/RESULTS.md`.
+Those reviews split into independent roles in advance, which is the case a Graph handles best. A third task gave each role private facts that had to be combined across roles. There too, an Adhocracy scored no better (1.7 out of 5) than a Graph (2.7) or agents as tools (2.0), at 12 to 20 times the cost. Members read each other's results but did not combine facts across roles. If you can name the steps or roles up front, use a Graph. Method and raw data are in `strands-py/tests_integ/adhocracy/RESULTS.md`.
 
 Ways to reduce cost: use fewer members, set `max_writes_per_cycle=1`, lower `context_entries`, and set a `token_budget`.
 
@@ -238,14 +238,14 @@ Things to know:
 - A worker handles one cycle at a time and keeps session state in memory.
 - Remote cycles report a stop decision and a cycle metric. `result.state.results` has no per-member `AgentResult` for remote members, so use `result.cycle_metrics` for usage.
 - Resuming an interrupt over A2A is not supported yet.
+- On AgentCore Runtime, use `strands.experimental.adhocracy.agentcore`. `runtime_endpoint(region, arn)` builds the A2A URL, and passing `client_config_factory(boto_session, region)` as `client_config_factory` signs requests with SigV4 and sets the runtime session id to the Adhocracy session id, so every member of a session shares one runtime session. The worker server answers `/ping` with `HealthyBusy` while a cycle runs.
 - The host polls the board between cycles. There is no push notification, so the delay between a write and the next member's cycle is bounded by the host's `poll_interval`.
 
 ## Current limits
 
 - Experimental API.
-- Measured only on Amazon Nova Pro with two scenarios. Ergo did not converge under this protocol in exploratory runs.
-- No comparison with other multi-agent patterns yet.
+- Measured only with Amazon Nova Pro as the member model, on three scenarios. Ergo did not converge under this protocol in exploratory runs.
+- In every measured scenario, including one with facts split across roles, it cost more than a Graph and did not score higher.
 - The host schedules cycles by polling the board. There is no push notifier.
 - Interrupts cannot be resumed through the A2A transport.
-- The A2A path is tested in-process only. It has not run across real networks or on AgentCore.
-- No Terraform module or deployment guide.
+- The Terraform in `strands-py/tests_integ/adhocracy/terraform` is a test deployment, not a production module.

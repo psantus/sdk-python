@@ -22,6 +22,7 @@ from typing import Any
 
 import boto3
 from run_scenarios import (
+    MODEL_IDS,
     ROLES,
     SCENARIOS,
     ScenarioName,
@@ -32,6 +33,7 @@ from run_scenarios import (
 )
 
 from strands import Agent
+from strands.models import BedrockModel
 from strands.multiagent import GraphBuilder
 
 MODEL = "nova-pro"
@@ -160,17 +162,36 @@ async def run_agents_as_tools(boto_session: boto3.Session, scenario: ScenarioNam
     }
 
 
-async def run_adhocracy(boto_session_profile: str, region: str, scenario: ScenarioName) -> dict[str, Any]:
-    """Run the Adhocracy scenario through the existing harness."""
-    result = await run_scenario(MODEL, scenario, boto_session_profile, region, 50)  # type: ignore[arg-type]
+async def run_adhocracy(
+    boto_session: boto3.Session, profile: str, region: str, scenario: ScenarioName, synthesize: bool
+) -> dict[str, Any]:
+    """Run the Adhocracy scenario through the existing harness.
+
+    With ``synthesize``, the full board (results, comments, messages) goes through the same synthesizer as the Graph,
+    and its tokens are added to the cost. Without it, the deterministic, length-bounded report is scored.
+    """
+    result = await run_scenario(MODEL, scenario, profile, region, 50)  # type: ignore[arg-type]
     usage = result["request_usage"]
-    return {
+    outcome = {
         "report": result["report"],
         "input_tokens": int(usage["inputTokens"]),
         "output_tokens": int(usage["outputTokens"]),
         "duration_seconds": result["duration_seconds"],
         "status": f"{result['status']}/{result['stop_reason']}",
     }
+    if synthesize:
+        board = "\n\n".join(f"[{item['author']} {item['kind']}]\n{item['content']}" for item in result["board"])
+        writer = synthesizer(boto_session, scenario)
+        started = time.perf_counter()
+        report = await writer.invoke_async(f"{request_for(scenario)}\n\nSpecialist board entries:\n{board}")
+        used = usage_of(writer)
+        outcome.update(
+            report=str(report).strip(),
+            input_tokens=outcome["input_tokens"] + used["input"],
+            output_tokens=outcome["output_tokens"] + used["output"],
+            duration_seconds=outcome["duration_seconds"] + time.perf_counter() - started,
+        )
+    return outcome
 
 
 async def judge(
@@ -180,7 +201,12 @@ async def judge(
     criteria = RUBRIC[scenario]
     numbered = "\n".join(f"{index + 1}. {text}" for index, text in enumerate(criteria))
     judge_agent = Agent(
-        model=create_model(boto_session, judge_model, scenario, "judge"),  # type: ignore[arg-type]
+        model=BedrockModel(
+            boto_session=boto_session,
+            model_id=MODEL_IDS[judge_model],  # type: ignore[index]
+            max_tokens=16_000,
+            request_metadata={"project": "adhocracy-test", "scenario": scenario, "role": "judge"},
+        ),
         system_prompt=(
             "You grade an architecture-review report. Answer each criterion with true or false, strictly. "
             'Reply with only a JSON object like {"answers": [true, false, ...]} with one boolean per criterion.'
@@ -192,7 +218,10 @@ async def judge(
     prompt = (
         f"Scenario facts, including every role's private facts:\n{facts}\n\nCriteria:\n{numbered}\n\nReport:\n{report}"
     )
-    text = str(await judge_agent.invoke_async(prompt))
+    try:
+        text = str(await judge_agent.invoke_async(prompt))
+    except Exception as error:  # noqa: BLE001 - a judge failure must not discard a paid pattern run
+        return {"score": None, "answers": None, "raw": repr(error)}
     try:
         start, end = text.index("{"), text.rindex("}") + 1
         answers = [bool(item) for item in json.loads(text[start:end])["answers"]]
@@ -212,6 +241,7 @@ async def main() -> None:
     parser.add_argument("--budget-usd", type=float, default=4.0)
     parser.add_argument("--scenarios", nargs="+", choices=tuple(RUBRIC), default=["agreement", "conflict"])
     parser.add_argument("--patterns", nargs="+", choices=PATTERNS, default=list(PATTERNS))
+    parser.add_argument("--synthesize-adhocracy", action="store_true")
     parser.add_argument("--judge-model", choices=("nova-pro", "ergo"), default=MODEL)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -226,7 +256,13 @@ async def main() -> None:
                     raise SystemExit(f"stopping: estimated spend {spent:.2f} reached the budget {args.budget_usd}")
                 try:
                     if pattern == "adhocracy":
-                        outcome = await run_adhocracy(args.profile, args.region, scenario)  # type: ignore[arg-type]
+                        outcome = await run_adhocracy(
+                            boto_session,
+                            args.profile,
+                            args.region,
+                            scenario,  # type: ignore[arg-type]
+                            args.synthesize_adhocracy,
+                        )
                     elif pattern == "graph":
                         outcome = await run_graph(boto_session, scenario)  # type: ignore[arg-type]
                     else:

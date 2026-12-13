@@ -313,6 +313,11 @@ async def run_scenario(
         "work_input_tokens_estimate": sum(metric.work_input_tokens_estimate for metric in result.cycle_metrics),
         "entry_counts": dict(sorted(entries_by_kind.items())),
         "report": report_entry.content,
+        "board": [
+            {"author": entry.author, "kind": entry.kind, "content": entry.content}
+            for entry in result.entries
+            if entry.kind in {"result", "comment", "message"}
+        ],
         "reporter_response": str(reporter_result).strip(),
         "cost_estimate": estimate_cost(reporter_result),
     }
