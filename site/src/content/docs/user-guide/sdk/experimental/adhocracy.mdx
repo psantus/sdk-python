@@ -191,12 +191,61 @@ Pass policy objects to replace parts of the default behavior. Each is a protocol
 - `EntryValidationPolicy` checks who may write which entry.
 - `ReportPolicy` builds summaries and the final report.
 
-Members can also be remote. A `SquadMember` with `mode="proxy"` wraps an `A2AAgent` and the host relays a bounded context to it. Distributed execution through `mode="direct"` and the A2A transport is not complete yet.
+Members can also be remote. A `SquadMember` with `mode="proxy"` wraps an `A2AAgent` and the host relays a bounded context to it.
+
+## Run members in separate runtimes
+
+To run each member in its own process or runtime, host each one as an A2A server and let a single host schedule the cycles. All runtimes share one `BlackboardStore`, such as the DynamoDB store, so board contents never travel through A2A. The host sends only a small JSON request with the session id, and the member replies with its stop decision and token metrics.
+
+This needs the `a2a` extra and the `strands.experimental.adhocracy.a2a` module.
+
+On each member's runtime, wrap an `AdhocracyWorker` in the A2A server:
+
+```python
+from strands.experimental.adhocracy import AdhocracyConfig, AdhocracyWorker, SquadIdentity, SquadMember
+from strands.experimental.adhocracy.a2a import AdhocracyWorkerA2AServer
+
+roster = [SquadIdentity("security", "Threat modeling"), SquadIdentity("reliability", "Availability and recovery")]
+config = AdhocracyConfig(cursor_mode="store", max_writes_per_cycle=1)  # use the same config on every runtime
+
+worker = AdhocracyWorker(SquadMember("security", security_agent), roster, store=store, config=config)
+AdhocracyWorkerA2AServer(worker, port=9001, http_url="https://security.example.com").serve()
+```
+
+On the host, declare each remote member as `mode="direct"` and route cycles with the A2A transport factory:
+
+```python
+from strands.agent.a2a_agent import A2AAgent
+from strands.experimental.adhocracy.a2a import A2AMemberCycleTransportFactory
+
+endpoints = {"security": "https://security.example.com", "reliability": "https://reliability.example.com"}
+host = Adhocracy(
+    [SquadMember(name, A2AAgent(url), mode="direct") for name, url in endpoints.items()],
+    roster=roster,
+    store=store,
+    transport_factory=A2AMemberCycleTransportFactory(endpoints),
+    config=config,
+)
+result = host("Review this design")
+```
+
+Members hosted by the host process can be mixed in. The transport runs them locally.
+
+Things to know:
+
+- The worker takes its author identity from its own configuration, never from the request. The endpoint still lets any caller trigger a cycle for a session id, so protect it with your platform's authentication, and pass a configured `ClientConfig` to the factory for the matching client credentials.
+- Use the same `AdhocracyConfig` and roster on the host and every worker. Set `cursor_mode="store"` so a restarted worker resumes from its saved cursor.
+- A worker handles one cycle at a time and keeps session state in memory.
+- Remote cycles report a stop decision and a cycle metric. `result.state.results` has no per-member `AgentResult` for remote members, so use `result.cycle_metrics` for usage.
+- Resuming an interrupt over A2A is not supported yet.
+- The host polls the board between cycles. There is no push notification, so the delay between a write and the next member's cycle is bounded by the host's `poll_interval`.
 
 ## Current limits
 
 - Experimental API.
 - Measured only on Amazon Nova Pro with two scenarios. Ergo did not converge under this protocol in exploratory runs.
 - No comparison with other multi-agent patterns yet.
-- No notifier other than next-cycle polling.
+- The host schedules cycles by polling the board. There is no push notifier.
+- Interrupts cannot be resumed through the A2A transport.
+- The A2A path is tested in-process only. It has not run across real networks or on AgentCore.
 - No Terraform module or deployment guide.

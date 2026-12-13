@@ -384,7 +384,7 @@ Measured results are in `strands-py/tests_integ/adhocracy/RESULTS.md`.
 
 - DynamoDB backend against real DynamoDB (implemented and tested with moto only);
 - an immediate infrastructure notifier;
-- real A2A direct transport between processes;
+- the host-driven A2A transport across real networks (implemented, tested in-process over ASGI only);
 - AgentCore deployment;
 - Terraform, IAM validation, and teardown;
 - quantitative comparison with agents-as-tools and Graph.
@@ -407,6 +407,22 @@ AWS test resources will be provisioned only through Terraform and tagged as one 
 resource inventory, and destroy command will be retained. Apply still requires explicit confirmation; teardown is not
 automatic because idle AgentCore runtimes do not incur invocation charges, while associated storage and logs remain
 separately visible.
+
+## Future direction: the board as an AgentCore Runtime
+
+Not implemented. A third `BlackboardStore` and `Notifier` implementation could run the board as its own AgentCore
+Runtime service, with these properties:
+
+- Every worker uses the same runtime session id as the Adhocracy session id. This unifies the conversation and routes
+  every participant to the same board instance, so session isolation comes from the runtime.
+- The board is not durable. Ending the runtime session ends the board, so no eviction logic is needed.
+- A single writer process makes append and claim atomic without transactions, and its stream can push new entries,
+  which serves as the immediate notifier.
+- The service can check the caller's identity before accepting a write, which answers open question 4.
+- Anything that must outlive a session, such as final reports and decisions, is stored in AgentCore Memory.
+
+Open points: the idle and maximum lifetime of a runtime session must exceed the longest Adhocracy session, and the
+routing of all participants to one runtime session must be verified against the AgentCore documentation.
 
 ## Sources
 
