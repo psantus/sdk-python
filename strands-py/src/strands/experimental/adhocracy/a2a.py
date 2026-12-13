@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from typing import Any
 from urllib.parse import urlparse
@@ -31,6 +31,9 @@ from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import AgentCapabilities, AgentCard, AgentSkill
 from a2a.utils import new_agent_text_message
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from ...agent.a2a_agent import A2AAgent
 from ._types import AdhocracyCycleMetric, BlackboardValidationError, StopDecision
@@ -139,6 +142,21 @@ def _load(payload: str, expected_type: str) -> dict[str, Any]:
     return data
 
 
+class _EndpointA2AAgent(A2AAgent):
+    """A2A client that always sends to the configured endpoint, not to the URL advertised in the agent card.
+
+    A worker behind a proxy or a managed runtime cannot always know its own public URL, so its card may advertise a
+    different address than the one the host used to reach it.
+    """
+
+    async def get_agent_card(self) -> AgentCard:
+        card = await super().get_agent_card()
+        if card.url != self.endpoint:
+            card = card.model_copy(update={"url": self.endpoint})
+            self._agent_card = card
+        return card
+
+
 class A2AMemberCycleTransport:
     """Invoke member cycles through A2A, falling back to local handlers for members hosted by this process."""
 
@@ -167,7 +185,7 @@ class A2AMemberCycleTransport:
             raise BlackboardValidationError(f"members configured as both remote and local: {overlap}")
         self._handlers = dict(handlers)
         self._clients = {
-            member: A2AAgent(endpoint, name=member, client_config=client_config, timeout=timeout)
+            member: _EndpointA2AAgent(endpoint, name=member, client_config=client_config, timeout=timeout)
             for member, endpoint in endpoints.items()
         }
 
@@ -212,6 +230,7 @@ class A2AMemberCycleTransportFactory:
         endpoints: Mapping[str, str],
         *,
         client_config: ClientConfig | None = None,
+        client_config_factory: Callable[[str], ClientConfig] | None = None,
         timeout: int = 300,
     ) -> None:
         """Initialize the factory.
@@ -219,10 +238,13 @@ class A2AMemberCycleTransportFactory:
         Args:
             endpoints: A2A base URL for each remotely hosted member name.
             client_config: A2A client configuration, for authentication and transport settings.
+            client_config_factory: Builds a client configuration from the session id, for platforms that need
+                per-session request headers. Takes precedence over ``client_config``.
             timeout: HTTP timeout in seconds for clients the transports create.
         """
         self._endpoints = dict(endpoints)
         self._client_config = client_config
+        self._client_config_factory = client_config_factory
         self._timeout = timeout
 
     def __call__(
@@ -233,10 +255,11 @@ class A2AMemberCycleTransportFactory:
         **kwargs: Any,
     ) -> MemberCycleTransport:
         """Create a transport for one session."""
+        client_config = self._client_config_factory(session_id) if self._client_config_factory else self._client_config
         return A2AMemberCycleTransport(
             self._endpoints,
             handlers,
-            client_config=self._client_config,
+            client_config=client_config,
             timeout=self._timeout,
         )
 
@@ -248,6 +271,11 @@ class _WorkerExecutor(AgentExecutor):
         self._worker = worker
         # One cycle at a time: the worker keeps per-session state in memory.
         self._lock = asyncio.Lock()
+
+    @property
+    def busy(self) -> bool:
+        """Return whether a cycle is running."""
+        return self._lock.locked()
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         request = decode_cycle_request(context.get_user_input())
@@ -285,8 +313,9 @@ class AdhocracyWorkerA2AServer:
         self.port = port
         self.http_url = (http_url or f"http://{host}:{port}").rstrip("/") + "/"
         self.version = version
+        self._executor = _WorkerExecutor(worker)
         self.request_handler = DefaultRequestHandler(
-            agent_executor=_WorkerExecutor(worker),
+            agent_executor=self._executor,
             task_store=InMemoryTaskStore(),
         )
 
@@ -315,12 +344,17 @@ class AdhocracyWorkerA2AServer:
     def to_starlette_app(self) -> Starlette:
         """Build the ASGI application, mounted under the path of ``http_url`` when it has one."""
         a2a_app = A2AStarletteApplication(agent_card=self.public_agent_card, http_handler=self.request_handler).build()
+        a2a_app.routes.append(Route("/ping", self._ping))
         mount_path = urlparse(self.http_url).path.rstrip("/")
         if not mount_path:
             return a2a_app
         parent = Starlette()
         parent.mount(mount_path, a2a_app)
         return parent
+
+    async def _ping(self, request: Request) -> JSONResponse:
+        """Report health. ``HealthyBusy`` keeps a managed runtime session alive while a cycle runs."""
+        return JSONResponse({"status": "HealthyBusy" if self._executor.busy else "Healthy"})
 
     def serve(self, **kwargs: Any) -> None:
         """Serve the worker with uvicorn until interrupted."""
