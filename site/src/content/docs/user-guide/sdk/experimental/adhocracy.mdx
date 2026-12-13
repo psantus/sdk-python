@@ -1,0 +1,202 @@
+---
+unsupportedLanguages: [TypeScript, Rust]
+title: Adhocracy
+description: 'Coordinate peer agents through a shared blackboard with the experimental Adhocracy pattern: claims, comments, deterministic stop rules, and a DynamoDB store.'
+tags: [multi-agent]
+experimental: true
+sourceLinks:
+  - path: strands-py/src/strands/experimental/adhocracy/adhocracy.py
+  - path: strands-py/src/strands/experimental/adhocracy/store.py
+  - path: strands-py/src/strands/experimental/adhocracy/dynamodb.py
+sidebar:
+  label: "Adhocracy"
+  badge:
+    text: Experimental
+    variant: note
+---
+
+An `Adhocracy` runs a squad of peer agents that coordinate by mutual adjustment. No agent routes work to another, and no orchestrator model decides who speaks next. Members read a shared, append-only blackboard, claim a topic before working on it, post results and comments, and stop when nothing new is happening.
+
+The API is experimental and can change between minor releases. It lives in `strands.experimental.adhocracy`.
+
+## When to use it
+
+Use an Adhocracy when several specialists should look at one problem, may disagree, and the disagreement should be kept rather than averaged away. Architecture reviews, risk assessments, and multi-perspective analyses fit this shape.
+
+Prefer another pattern when:
+
+- The steps are known in advance. Use a [Graph](../multi-agent/graph.md) or a workflow.
+- One agent can finish the task with tools. Use [agents as tools](../multi-agent/agents-as-tools.md).
+- Cost matters more than perspective diversity. Members spend a large share of their input tokens on the protocol (see [Cost](#cost)).
+
+## Quick start
+
+```python
+from strands import Agent
+from strands.experimental.adhocracy import Adhocracy, AdhocracyConfig, SquadMember
+
+squad = [
+    SquadMember(
+        "security",
+        Agent(system_prompt="You review designs for security risks."),
+        description="Threat modeling and data protection",
+    ),
+    SquadMember(
+        "reliability",
+        Agent(system_prompt="You review designs for availability and recovery."),
+        description="Availability, failover, and recovery objectives",
+    ),
+    SquadMember(
+        "cost",
+        Agent(system_prompt="You review designs for cost against the budget."),
+        description="Run cost and budget fit",
+    ),
+]
+
+adhocracy = Adhocracy(
+    squad,
+    config=AdhocracyConfig(
+        max_entries=80,
+        token_budget=400_000,
+        execution_timeout=600,
+        max_writes_per_cycle=1,
+    ),
+)
+
+result = adhocracy("Review this design: one region, managed API, encrypted object storage.")
+
+print(result.status, result.stop_reason)
+for entry in result.entries:
+    print(entry.seq, entry.author, entry.kind, entry.content)
+```
+
+`result.stop_reason` is one of `quiescence`, `max_entries`, `token_budget`, `execution_timeout`, `error`, `cancelled`, or `interrupted`. The call also works asynchronously with `await adhocracy.invoke_async(...)`, and `adhocracy.stream_async(...)` yields events while members work.
+
+## How it works
+
+Members never message each other directly through the model. Each member runs in cycles. In one cycle the framework gives the member a bounded view of the board, the squad roster, and the member's active claims. The member then writes through blackboard tools.
+
+The protocol is enforced in code, not left to the prompt:
+
+- A member must claim a topic before posting a `result` on it. The claim is atomic, so two members cannot hold the same topic.
+- A completed topic cannot be claimed again.
+- By default a member holds one active claim at a time (`max_active_claims_per_member`).
+- Comments are idempotent per author and referenced entry.
+- Set `max_writes_per_cycle=1` to force a member to re-read the board between actions. In the measured runs it was set to 1.
+- Entry identity, sequence, timestamp, and provenance come from the framework. Models cannot set them.
+
+A session stops by deterministic rules: no member has anything new to add (quiescence), or a limit in `AdhocracyConfig` is reached. A report entry is then published. The default report keeps divergent positions visible instead of resolving them.
+
+## Configuration
+
+`AdhocracyConfig` holds the limits. Every value is validated at construction.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `max_entries` | 200 | Stop after this many entries. |
+| `max_entry_tokens` | 375 | Estimated token cap for one entry. |
+| `context_entries` | 20 | Board entries shown to a member per cycle. |
+| `summary_interval` | 25 | Entries between summaries. |
+| `token_budget` | `None` | Stop when member usage exceeds this many tokens. |
+| `execution_timeout` | 900.0 | Seconds before the session stops. |
+| `max_cycles_per_participant` | 50 | Cycle cap per member. |
+| `max_active_claims_per_member` | 1 | Open claims one member may hold. |
+| `max_writes_per_cycle` | `None` | Writes allowed per cycle before the member must re-read. |
+| `session_ttl` | `None` | Session lifetime in seconds, for stores that support it. |
+
+Always set `token_budget` and `execution_timeout`. Without them, a session ends only on quiescence or `max_entries`.
+
+## Use an Adhocracy behind a conversational agent
+
+The `AdhocracyReporter` gives an ordinary `Agent` three tools: `bb_open`, `bb_status`, and `bb_report`. The agent opens a session from the user's request and returns the report. It does not assign work or settle disagreements. This is also the way to expose an Adhocracy through `A2AServer`, which accepts an `Agent`.
+
+```python
+from strands import Agent
+from strands.experimental.adhocracy import AdhocracyReporter
+
+reporter_agent = Agent(system_prompt="Open a review for each request, then return the report unchanged.")
+reporter = AdhocracyReporter(reporter_agent, adhocracy)
+
+reporter_agent("Review the payment API design")
+session_result = next(iter(reporter.results.values()))
+```
+
+The reporter agent must not also be a squad member.
+
+## Stores
+
+The blackboard is stored through the `BlackboardStore` protocol. It needs an atomic append with a gap-free sequence, durable reader cursors, and an atomic claim.
+
+| Store | Use for |
+| --- | --- |
+| `InMemoryBlackboardStore` (default) | Tests and a single process. |
+| `DynamoDBBlackboardStore` | Several processes or runtimes sharing one board. |
+
+You can supply your own implementation. Reuse `store_conformance.py` from the test suite to check it.
+
+### DynamoDB
+
+`DynamoDBBlackboardStore` lives in `strands.experimental.adhocracy.dynamodb` and is not imported by the package, so the core stays cloud neutral. It needs only `boto3`, which the SDK already depends on.
+
+Create one on-demand table. The partition key `pk` and sort key `sk` are both strings. Enable DynamoDB TTL on the `expires_at` attribute if you set `session_ttl`. Tag the table according to your organization's rules.
+
+```python
+import boto3
+from strands.experimental.adhocracy import Adhocracy, AdhocracyConfig
+from strands.experimental.adhocracy.dynamodb import DynamoDBBlackboardStore
+
+# One-time setup. Prefer infrastructure as code for real environments.
+boto3.client("dynamodb").create_table(**DynamoDBBlackboardStore.table_schema("adhocracy-board"))
+
+store = DynamoDBBlackboardStore("adhocracy-board", region_name="us-east-1")
+adhocracy = Adhocracy(squad, store=store, config=AdhocracyConfig(session_ttl=86_400))
+```
+
+The caller needs `dynamodb:GetItem`, `PutItem`, `UpdateItem`, and `Query` on the table. `TransactWriteItems` is authorized through the underlying `PutItem` and `UpdateItem` permissions.
+
+Behavior to know:
+
+- Appends use a transaction with a compare-and-set on a counter. Under heavy contention a writer retries, up to `max_append_attempts` (default 100), then raises `BlackboardError`.
+- Reads are strongly consistent.
+- DynamoDB deletes expired items lazily. The store checks expiry itself, so an expired session raises `BlackboardSessionExpiredError` even before deletion. Creating a session whose id is expired but not yet deleted also raises that error. Use a new id.
+- Each entry is stored as one item. Keep `max_entry_tokens` well below the 400 KB item limit, which is the default.
+
+## Observe a run
+
+Each member cycle produces an `AdhocracyCycleMetric` in `result.cycle_metrics`, and a stream event named `adhocracy_cycle_metrics`. New entries emit `blackboard_entry` events.
+
+```python
+protocol = sum(m.orchestration_input_tokens_estimate for m in result.cycle_metrics)
+work = sum(m.work_input_tokens_estimate for m in result.cycle_metrics)
+print(f"protocol share: {protocol / (protocol + work):.0%}")
+```
+
+The split between protocol and work is an estimate based on character counts, so treat it as a lower bound and not as billing data.
+
+## Cost
+
+In two measured architecture reviews on Amazon Nova Pro, the protocol took 54% and 61% of member input tokens. The runs used 31 and 36 model calls, 113,000 and 147,000 tokens, and cost about USD 0.10 and 0.13. Both ended by quiescence, and the conflicting scenario kept its divergent positions in the report.
+
+These are two scenarios on one model, run once each. They show the pattern works. They do not show it is cheaper or better than a Graph or agents as tools, because that comparison has not been run yet. The raw results and method are in `strands-py/tests_integ/adhocracy/RESULTS.md`.
+
+Ways to reduce cost: use fewer members, set `max_writes_per_cycle=1`, lower `context_entries`, and set a `token_budget`.
+
+## Customize behavior
+
+Pass policy objects to replace parts of the default behavior. Each is a protocol with a default implementation:
+
+- `ActivationPolicy` decides when a member runs a cycle.
+- `ContextPolicy` selects the board entries a member sees.
+- `StopPolicy` decides when the session ends.
+- `EntryValidationPolicy` checks who may write which entry.
+- `ReportPolicy` builds summaries and the final report.
+
+Members can also be remote. A `SquadMember` with `mode="proxy"` wraps an `A2AAgent` and the host relays a bounded context to it. Distributed execution through `mode="direct"` and the A2A transport is not complete yet.
+
+## Current limits
+
+- Experimental API.
+- Measured only on Amazon Nova Pro with two scenarios. Ergo did not converge under this protocol in exploratory runs.
+- No comparison with other multi-agent patterns yet.
+- No notifier other than next-cycle polling.
+- No Terraform module or deployment guide.
