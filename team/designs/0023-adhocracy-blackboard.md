@@ -17,10 +17,13 @@ disagreement. A restricted reporter opens the session, observes deterministic st
 
 The public name describes the coordination model: a minimal-protocol adhocracy based on mutual adjustment. `SquadMember`
 describes one peer. Blackboard names remain on the storage and entry types because the blackboard is the communication
-mechanism. `AgileSquad` was rejected because it suggests the Agile software method, which is not part of the design.
+mechanism.
 
-Phase 1 implements local execution with no AWS calls and no real model dependency. The feature remains experimental
-until distributed execution and real-world validation satisfy the repository's graduation criteria.
+The local framework is implemented and has been run against Amazon Nova Pro on two architecture-review scenarios (see
+`strands-py/tests_integ/adhocracy/RESULTS.md`). Those runs show the protocol converges, but coordination used 54% to 61%
+of member input tokens, and there is no comparison with Graph or agents-as-tools yet. Distributed execution (DynamoDB
+store, A2A transport) is not implemented. The feature stays experimental until that comparison and distributed
+validation satisfy the repository's graduation criteria.
 
 ## Problem
 
