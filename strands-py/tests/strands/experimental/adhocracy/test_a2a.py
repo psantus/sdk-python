@@ -1,12 +1,18 @@
 """Tests for the A2A transport and worker server, run over in-process ASGI."""
 
+import socket
+import threading
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+import boto3
 import httpx
 import pytest
 import pytest_asyncio
+import uvicorn
 from a2a.client import ClientConfig
+from moto import mock_aws
 
 from strands import Agent
 from strands.experimental.adhocracy import (
@@ -31,9 +37,11 @@ from strands.experimental.adhocracy.a2a import (
     encode_cycle_request,
     encode_cycle_result,
 )
+from strands.experimental.adhocracy.dynamodb import DynamoDBBlackboardStore
 from strands.multiagent.base import Status
 from tests.fixtures.mocked_model_provider import MockedModelProvider
 
+from .test_dynamodb_store import _SerializedClient
 from .test_worker import _member, _text
 
 
@@ -197,3 +205,71 @@ async def test_host_runs_remote_member_through_a2a(http_client_factory: Any) -> 
     assert [metric.member for metric in tru_result.cycle_metrics] == ["remote"]
     assert [entry.kind for entry in tru_result.entries] == ["request", "join", "intent", "result", "pass", "report"]
     assert [entry.author for entry in tru_result.entries if entry.kind == "result"] == ["remote"]
+
+
+class _UvicornThread:
+    """Serve an ASGI app on a real localhost socket in a background thread."""
+
+    def __init__(self, app: Any, port: int) -> None:
+        self._server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+        self._thread = threading.Thread(target=self._server.run, daemon=True)
+
+    def __enter__(self) -> "_UvicornThread":
+        self._thread.start()
+        deadline = time.monotonic() + 10
+        while not self._server.started:
+            if time.monotonic() > deadline:
+                raise RuntimeError("uvicorn did not start")
+            time.sleep(0.02)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.should_exit = True
+        self._thread.join(timeout=10)
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.mark.asyncio
+async def test_two_workers_over_real_sockets_share_a_dynamodb_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "testing")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    with mock_aws():
+        dynamodb = boto3.client("dynamodb", region_name="us-east-1")
+        dynamodb.create_table(**DynamoDBBlackboardStore.table_schema("board"))
+        store = DynamoDBBlackboardStore("board", client=_SerializedClient(dynamodb))
+        config = AdhocracyConfig(max_entries=30, summary_interval=30, cursor_mode="store")
+        roster = [SquadIdentity("alice", "security specialist"), SquadIdentity("bob", "reliability specialist")]
+        ports = {"alice": _free_port(), "bob": _free_port()}
+        servers = {
+            name: AdhocracyWorkerA2AServer(
+                AdhocracyWorker(_member(name), roster, store=store, config=config),
+                port=ports[name],
+            )
+            for name in ports
+        }
+        with (
+            _UvicornThread(servers["alice"].to_starlette_app(), ports["alice"]),
+            _UvicornThread(servers["bob"].to_starlette_app(), ports["bob"]),
+        ):
+            endpoints = {name: f"http://127.0.0.1:{port}" for name, port in ports.items()}
+            host = Adhocracy(
+                [SquadMember(name, _placeholder(name), mode="direct") for name in ports],
+                roster=roster,
+                store=store,
+                transport_factory=A2AMemberCycleTransportFactory(endpoints),
+                config=config,
+            )
+
+            tru_result = await host.invoke_async("Review")
+
+    assert tru_result.status == Status.COMPLETED
+    assert tru_result.stop_reason == "quiescence"
+    assert {metric.member for metric in tru_result.cycle_metrics} == {"alice", "bob"}
+    assert len([entry for entry in tru_result.entries if entry.kind == "result"]) == 1
+    assert {entry.author for entry in tru_result.entries if entry.kind == "join"} == {"alice", "bob"}
