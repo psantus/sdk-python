@@ -148,14 +148,34 @@ enable.
 Total spend for this scenario: about USD 1.03. Raw data: `results/comparison-coupled.json` and
 `results/comparison-coupled-adhocracy-synthesized.json`.
 
+## Coupled scenario with Ergo as the writer
+
+Earlier Ergo runs hit the 50-turn cap. They also used a 4,096-token output limit per call, which Ergo's reasoning
+consumes. This run raised the output limit to 16,000 tokens, the call cap to 200, the token budget to 1.5 million, the
+per-member cycle cap to 25, and the timeout to 30 minutes. All three patterns used Ergo as the writer. Nova Pro judged,
+so the judge is a different model from the writers. Ergo has no list price in the installed catalog, so only tokens
+are reported.
+
+| Pattern | Mean tokens | Mean time | Scores (3 runs) | Mean score |
+|---|---:|---:|---|---:|
+| Adhocracy, board through the shared synthesizer | 70,201 | 134 s | 5, 5, 5 | 5.0 |
+| Graph | 20,823 | 31 s | 5, 5, 5 | 5.0 |
+| Agents-as-tools | 15,822 | 23 s | 5, 5, 5 | 5.0 |
+
+With the larger limits, every Adhocracy run reached quiescence. Ergo used fewer tokens than Nova Pro on the same
+pattern. Every pattern made all five cross-role deductions. The low coupled scores with Nova Pro came from the model,
+not from the coordination pattern. With Ergo, the rubric is saturated and no longer separates the patterns. Adhocracy
+still used 3.4 to 4.4 times more tokens and took 4 to 6 times longer for the same score. Raw data:
+`results/comparison-coupled-ergo.json`.
+
 ## Conclusion
 
-Across 27 measured runs on three scenarios, Adhocracy used 16 to 31 times more tokens than a Graph or agents-as-tools and never scored
-higher. The evidence does not support using it over a Graph or agents-as-tools with Nova Pro, including on the
-coupled task built to favor it. A stronger model, a prompt that asks members to check results against their own
-private facts, or a different task could change this, but none of those has been measured.
+Across 36 measured runs on three scenarios and two models, Adhocracy never scored higher than a Graph or
+agents-as-tools. It used 16 to 31 times more tokens with Nova Pro and 3.4 to 4.4 times more with Ergo, and it was
+always slower. With Ergo, every pattern reached the maximum score on the coupled task, so the remaining question is
+whether a harder task would separate them. That task has not been built.
 
-## Ergo observations
+## Early Ergo observations
 
 A minimal Ergo call succeeded with 78 input tokens, 49 output tokens, and the exact requested response. Ergo rejects the
 `temperature` field, so its model configuration omits it.

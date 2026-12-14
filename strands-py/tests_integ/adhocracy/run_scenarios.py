@@ -160,7 +160,8 @@ def create_model(
     return BedrockModel(
         boto_session=boto_session,
         model_id=MODEL_IDS[model_name],
-        max_tokens=4096,
+        # Ergo spends output tokens on reasoning, so it needs a larger output budget.
+        max_tokens=16_000 if model_name == "ergo" else 4096,
         request_metadata={
             "project": "adhocracy-test",
             "scenario": scenario,
@@ -261,13 +262,15 @@ async def run_scenario(
     profile: str,
     region: str,
     max_calls: int,
+    total_tokens: int = 500_000,
+    **config_overrides: Any,
 ) -> dict[str, Any]:
     """Run one end-to-end scenario and return only observed measurements."""
     boto_session = boto3.Session(profile_name=profile, region_name=region)
     members = [create_member(boto_session, model_name, scenario, role) for role in ROLES]
     adhocracy = Adhocracy(
         members,
-        config=build_config(),
+        config=build_config(**config_overrides),
     )
     reporter = create_reporter(boto_session, model_name, scenario)
     reporter_adapter = AdhocracyReporter(reporter, adhocracy)
@@ -275,7 +278,7 @@ async def run_scenario(
     started = time.perf_counter()
     reporter_result = await reporter.invoke_async(
         request_for(scenario),
-        limits={"turns": max_calls, "total_tokens": 500_000},
+        limits={"turns": max_calls, "total_tokens": total_tokens},
     )
     duration_seconds = time.perf_counter() - started
     if len(reporter_adapter.results) != 1:

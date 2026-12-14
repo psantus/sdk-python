@@ -40,6 +40,7 @@ MODEL = "nova-pro"
 INPUT_USD_PER_MILLION = 0.80
 OUTPUT_USD_PER_MILLION = 3.20
 PATTERNS = ("adhocracy", "graph", "agents-as-tools")
+ADHOCRACY_LIMITS: dict[str, Any] = {"max_calls": 50, "total_tokens": 500_000, "config": {}}
 
 RUBRIC = {
     "agreement": [
@@ -107,8 +108,10 @@ def usage_of(agent: Agent) -> dict[str, int]:
     return {"input": int(usage["inputTokens"]), "output": int(usage["outputTokens"])}
 
 
-def cost_usd(input_tokens: int, output_tokens: int) -> float:
-    """Return the Nova Pro list-price cost in USD."""
+def cost_usd(input_tokens: int, output_tokens: int) -> float | None:
+    """Return the Nova Pro list-price cost in USD, or ``None`` for unpriced models."""
+    if MODEL != "nova-pro":
+        return None
     return input_tokens * INPUT_USD_PER_MILLION / 1e6 + output_tokens * OUTPUT_USD_PER_MILLION / 1e6
 
 
@@ -150,7 +153,9 @@ async def run_agents_as_tools(boto_session: boto3.Session, scenario: ScenarioNam
         context_manager=False,
     )
     started = time.perf_counter()
-    result = await orchestrator.invoke_async(request_for(scenario), limits={"turns": 20, "total_tokens": 200_000})
+    result = await orchestrator.invoke_async(
+        request_for(scenario), limits={"turns": 40, "total_tokens": ADHOCRACY_LIMITS["total_tokens"]}
+    )
     duration = time.perf_counter() - started
     usages = [usage_of(orchestrator), *(usage_of(agent) for agent in specialists)]
     return {
@@ -170,7 +175,15 @@ async def run_adhocracy(
     With ``synthesize``, the full board (results, comments, messages) goes through the same synthesizer as the Graph,
     and its tokens are added to the cost. Without it, the deterministic, length-bounded report is scored.
     """
-    result = await run_scenario(MODEL, scenario, profile, region, 50)  # type: ignore[arg-type]
+    result = await run_scenario(
+        MODEL,  # type: ignore[arg-type]
+        scenario,
+        profile,
+        region,
+        ADHOCRACY_LIMITS["max_calls"],
+        ADHOCRACY_LIMITS["total_tokens"],
+        **ADHOCRACY_LIMITS["config"],
+    )
     usage = result["request_usage"]
     outcome = {
         "report": result["report"],
@@ -204,7 +217,7 @@ async def judge(
         model=BedrockModel(
             boto_session=boto_session,
             model_id=MODEL_IDS[judge_model],  # type: ignore[index]
-            max_tokens=16_000,
+            max_tokens=16_000 if judge_model == "ergo" else 8_000,
             request_metadata={"project": "adhocracy-test", "scenario": scenario, "role": "judge"},
         ),
         system_prompt=(
@@ -242,9 +255,26 @@ async def main() -> None:
     parser.add_argument("--scenarios", nargs="+", choices=tuple(RUBRIC), default=["agreement", "conflict"])
     parser.add_argument("--patterns", nargs="+", choices=PATTERNS, default=list(PATTERNS))
     parser.add_argument("--synthesize-adhocracy", action="store_true")
-    parser.add_argument("--judge-model", choices=("nova-pro", "ergo"), default=MODEL)
+    parser.add_argument("--model", choices=("nova-pro", "ergo"), default="nova-pro")
+    parser.add_argument("--max-calls", type=int, default=50)
+    parser.add_argument("--total-tokens", type=int, default=500_000)
+    parser.add_argument("--token-budget", type=int, default=400_000)
+    parser.add_argument("--max-cycles", type=int, default=12)
+    parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--judge-model", choices=("nova-pro", "ergo"), default="nova-pro")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    global MODEL
+    MODEL = args.model
+    ADHOCRACY_LIMITS.update(
+        max_calls=args.max_calls,
+        total_tokens=args.total_tokens,
+        config={
+            "token_budget": args.token_budget,
+            "max_cycles_per_participant": args.max_cycles,
+            "execution_timeout": args.timeout,
+        },
+    )
 
     boto_session = boto3.Session(profile_name=args.profile, region_name=args.region)
     runs: list[dict[str, Any]] = []
@@ -272,7 +302,7 @@ async def main() -> None:
                     print(pattern, scenario, index, "ERROR", repr(error)[:120], flush=True)
                     continue
                 outcome["cost_usd"] = cost_usd(outcome["input_tokens"], outcome["output_tokens"])
-                spent += outcome["cost_usd"]
+                spent += outcome["cost_usd"] or 0.0
                 outcome["judge"] = await judge(
                     boto_session,
                     scenario,
@@ -286,7 +316,7 @@ async def main() -> None:
                     scenario,
                     index,
                     f"tokens={outcome['input_tokens'] + outcome['output_tokens']}",
-                    f"cost={outcome['cost_usd']:.4f}",
+                    f"cost={outcome['cost_usd']}",
                     f"score={outcome['judge'].get('score')}",
                     f"{outcome['duration_seconds']:.0f}s",
                     flush=True,
@@ -304,7 +334,7 @@ async def main() -> None:
             print(
                 f"{scenario:9} {pattern:16} runs={len(rows)} "
                 f"tokens={statistics.mean(r['input_tokens'] + r['output_tokens'] for r in rows):.0f} "
-                f"cost=${statistics.mean(r['cost_usd'] for r in rows):.4f} "
+                f"cost={statistics.mean(r['cost_usd'] for r in rows) if rows[0]['cost_usd'] is not None else 'n/a'} "
                 f"time={statistics.mean(r['duration_seconds'] for r in rows):.0f}s "
                 f"score={statistics.mean(scores) if scores else float('nan'):.1f}/5"
             )
